@@ -472,7 +472,7 @@ Webhook 会收到以下 JSON payload：
 
 配置页的读写走 **已鉴权的 `/dsh-notify` 通道**：
 
-1. **host 端**（`src/notify-rpc.ts` + `src/index.ts`）在 host `webServer` 上注册 `/dsh-notify` 前缀路由（用 `connection.requestRejection` 套用与内置通道相同的 Host/Origin + 浏览器鉴权闸门），处理 `notify.config.get/set`；写入时更新运行中的 `NotifyService` 并持久化到 `$DSH_HOME/notify/config.json`，重启后自动合并生效。**不使用 `ctx.connection.rpc.handle()`**：当前 dsh-client-connection 的该注册表把 Connection 服务自身的 context 当作路由所有者，第三方插件调用会抛 `cannot get property "webServer" without inject`，并连带整个插件激活失败。
+1. **host 端**（`src/notify-rpc.ts` + `src/index.ts`）在 host `webServer` 上注册 `/dsh-notify` 前缀路由，处理 `notify.config.get/set`；写入时更新运行中的 `NotifyService` 并持久化到 `$DSH_HOME/notify/config.json`，重启后自动合并生效。鉴权由路由自身声明：**DSH ≥ 0.3.0** 用 `auth: 'required'`，由宿主完成 Host/Origin + 浏览器鉴权并把已认证 Peer 传给 handler（`connection.requestRejection` 已在 0.3.0 随 BrowserAuth 一并移除，仍依赖它会导致路由根本不注册、设置页一直加载）；**DSH < 0.3.0** 没有路由级鉴权，handler 内保留 `requestRejection` 闸门，缺 Peer 时直接 401。**不使用 `ctx.connection.rpc.handle()`**：当前 dsh-client-connection 的该注册表把 Connection 服务自身的 context 当作路由所有者，第三方插件调用会抛 `cannot get property "webServer" without inject`，并连带整个插件激活失败。
 2. **client 端**（`src/client/`，tsdown 构建为 `client/client.js`）注册 `settings.section`（id `notify`），页面通过 `ctx.connection.rpc.call` 读写配置——不依赖 `settingsScope`，也不依赖 DSH 内部 settings 命名空间注入。
 3. 以 bundle 方式在 host 平面挂载：
 

@@ -6,10 +6,19 @@
  * The channel is a `webServer` prefix route (NOT `connection.rpc.handle()`,
  * which a third-party plugin cannot use: its registry captures the Connection
  * service's own context as owner, and that fiber does not inject `webServer`).
- * This test therefore provides the same two services a live host does —
- * `connection.requestRejection` + `webServer.register` — captures the route,
- * and drives it with a real request/response pair to exercise the whole wire
- * path: path parsing → JSON envelope → endpoint dispatch → response envelope.
+ *
+ * Two host generations are covered, because registration must work on both:
+ *   - DSH >= 0.3.0 removes `connection.requestRejection`; admission is declared
+ *     on the route (`auth: 'required'`) and the host passes the admitted Peer to
+ *     the handler. Requiring `requestRejection` here is exactly the regression
+ *     that left the settings page loading forever on 0.3.0 (the mount returned
+ *     early and no route was ever registered).
+ *   - DSH < 0.3.0 has no route-level admission, so the handler keeps the inline
+ *     `requestRejection` fence.
+ *
+ * Each generation's route is captured and driven with a real request/response
+ * pair to exercise the whole wire path: path parsing → JSON envelope → endpoint
+ * dispatch → response envelope.
  */
 
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -52,10 +61,20 @@ function makeResponse() {
   return res
 }
 
-/** Call the captured route the way the host web server does. */
-async function callRoute(route, endpoint, message, request = makeRequest(endpoint, message)) {
+/** The admitted Peer a 0.3.0 host hands to an `auth: 'required'` route. */
+const ADMITTED_PEER = Object.freeze({ id: 'peer-1' })
+
+/**
+ * Call the captured route the way the host web server does.
+ *
+ * `peer` is a rest argument so an explicit `undefined` (a host that admitted no
+ * Peer) is distinguishable from "caller did not care" — a default parameter
+ * would silently substitute the admitted Peer.
+ */
+async function callRoute(route, endpoint, message, request = makeRequest(endpoint, message), ...peerArg) {
   const res = makeResponse()
-  await route.handler(request, res)
+  const peer = peerArg.length === 0 ? ADMITTED_PEER : peerArg[0]
+  await route.handler(request, res, peer)
   return res
 }
 
@@ -69,9 +88,8 @@ async function run() {
   let route = null
   const fenced = []
   const ctx = new Context()
-  ctx.provide('connection', {
-    requestRejection: (req) => { fenced.push(req); return undefined },
-  })
+  // DSH >= 0.3.0 shape: Connection exposes no `requestRejection` at all.
+  ctx.provide('connection', {})
   ctx.provide('webServer', {
     register: (registered) => { route = registered; return () => { route = null } },
   })
@@ -95,26 +113,93 @@ async function run() {
     process.exitCode = 1
     return
   }
+  // Admission must be declared on the route; without it a 0.3.0 host would keep
+  // the default (still `required`) but the declaration is the documented
+  // contract and what makes the Peer reach the handler.
+  if (route.auth !== 'required') {
+    console.error(`✗ route must declare auth: 'required', got ${String(route.auth)}`)
+    process.exitCode = 1
+    return
+  }
   console.log(`✓ route registered: prefix ${route.path}`)
+  console.log("✓ route declares auth: 'required'")
 
-  // An unauthenticated request is fenced before dispatch.
+  // A 0.3.0 handler that receives no admitted Peer must refuse before dispatch:
+  // the bridge must never serve an unresolved admission.
+  const unadmittedMessage = { type: 'client-request', rpcId: 'x', method: NOTIFY_ENDPOINTS.configGet, payload: {} }
+  const unadmittedRes = await callRoute(
+    route,
+    NOTIFY_ENDPOINTS.configGet,
+    unadmittedMessage,
+    makeRequest(NOTIFY_ENDPOINTS.configGet, unadmittedMessage),
+    undefined,
+  )
+  if (unadmittedRes.statusCode !== 401 || unadmittedRes.body !== 'unauthorized') {
+    console.error(`✗ missing Peer must answer 401: ${unadmittedRes.statusCode} ${JSON.stringify(unadmittedRes.body)}`)
+    process.exitCode = 1
+    return
+  }
+  console.log('✓ missing admitted Peer answers 401 before dispatch')
+
+  // Legacy (< 0.3.0) host: the inline requestRejection fence still applies.
   const fenceCtx = new Context()
   let fencedRoute = null
-  fenceCtx.provide('connection', { requestRejection: () => 401 })
+  fenceCtx.provide('connection', { requestRejection: (req) => { fenced.push(req); return 401 } })
   fenceCtx.provide('webServer', { register: (registered) => { fencedRoute = registered; return () => {} } })
   await fenceCtx.plugin(notifyPlugin, { enabled: true })
+  if (fencedRoute === null) {
+    console.error('✗ a legacy host (no route-level admission) must still register the route')
+    process.exitCode = 1
+    return
+  }
   const fenceRes = makeResponse()
   await fencedRoute.handler(
     makeRequest(NOTIFY_ENDPOINTS.configGet, { type: 'client-request', rpcId: 'x', method: NOTIFY_ENDPOINTS.configGet, payload: {} }),
     fenceRes,
+    undefined,
   )
   if (fenceRes.statusCode !== 401 || fenceRes.body !== 'unauthorized') {
     console.error(`✗ fence not applied: ${fenceRes.statusCode} ${JSON.stringify(fenceRes.body)}`)
     process.exitCode = 1
     return
   }
+  if (fenced.length !== 1) {
+    console.error('✗ the legacy route must consult connection.requestRejection')
+    process.exitCode = 1
+    return
+  }
   console.log('✓ requestRejection fence answers 401 before dispatch')
   await fenceCtx.fiber.dispose()
+
+  // DSH 0.2.x host: no route-level `auth`, no Peer, but requestRejection admits
+  // the request. The extra `auth` key is inert there — 0.2.x matches only
+  // (kind, path) — so the request must reach the bridge normally. This pins the
+  // backwards-compatibility claim for the 0.2.2.x → 0.3.x upgrade path.
+  const legacyAdmitCtx = new Context()
+  let legacyAdmitRoute = null
+  legacyAdmitCtx.provide('connection', { requestRejection: () => undefined })
+  legacyAdmitCtx.provide('webServer', { register: (registered) => { legacyAdmitRoute = registered; return () => {} } })
+  await legacyAdmitCtx.plugin(notifyPlugin, { enabled: true, titlePrefix: '[OLD]' })
+  if (legacyAdmitRoute === null) {
+    console.error('✗ a 0.2.x host must register the route')
+    process.exitCode = 1
+    return
+  }
+  const legacyAdmitRes = await callRoute(
+    legacyAdmitRoute,
+    NOTIFY_ENDPOINTS.configGet,
+    { type: 'client-request', rpcId: 'old-1', method: NOTIFY_ENDPOINTS.configGet, payload: {} },
+    makeRequest(NOTIFY_ENDPOINTS.configGet, { type: 'client-request', rpcId: 'old-1', method: NOTIFY_ENDPOINTS.configGet, payload: {} }),
+    undefined,
+  )
+  const legacyAdmitBody = JSON.parse(legacyAdmitRes.body)
+  if (legacyAdmitRes.statusCode !== 200 || legacyAdmitBody.result?.ok !== true) {
+    console.error(`✗ a 0.2.x host must be served normally: ${legacyAdmitRes.statusCode} ${legacyAdmitRes.body}`)
+    process.exitCode = 1
+    return
+  }
+  console.log('✓ 0.2.x host (admitted, no Peer) still served')
+  await legacyAdmitCtx.fiber.dispose()
 
   // config.get returns the effective config through the wire envelope.
   const getRes = await callRoute(route, NOTIFY_ENDPOINTS.configGet, {
@@ -134,11 +219,6 @@ async function run() {
   }
   if (!getBody.result.ok || getBody.result.value?.titlePrefix !== '[DSH]') {
     console.error('✗ configGet returned unexpected config')
-    process.exitCode = 1
-    return
-  }
-  if (fenced.length !== 1) {
-    console.error('✗ the route must consult connection.requestRejection')
     process.exitCode = 1
     return
   }
