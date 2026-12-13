@@ -5,9 +5,18 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
  * Notify plugin Web RPC (authenticated channel): the Web settings page ⇄ Host
  * notification-configuration channel.
  *
- * The channel is a plain `webServer` prefix route fenced by Connection's own
- * Host/Origin + browser-auth check (`connection.requestRejection`). It does NOT
- * use `ctx.connection.rpc.handle()`: on current dsh-client-connection that
+ * The channel is a plain `webServer` prefix route. Admission is declared on the
+ * route itself (`auth: 'required'`): DSH 0.3.0 removed
+ * `connection.requestRejection` together with the rest of the BrowserAuth API
+ * (see the 0.2.2-rc.2 "Token Provider and route admission migration" guide), so
+ * registering a route with the old inline fence silently fails — the claim
+ * `typeof connection.requestRejection !== 'function'` is true, the mount returns
+ * early, and the settings page waits on a channel no one serves. `auth:
+ * 'required'` is also the DSH default; declaring it keeps the fence explicit and
+ * makes the handler receive the admitted Peer, which older DSH versions do not
+ * pass (there the same check still runs inline).
+ *
+ * It does NOT use `ctx.connection.rpc.handle()`: on current dsh-client-connection that
  * registry captures the Connection service's OWN context as the route owner
  * (`get rpc() { const owner = this.ctx; … }`) and registers through
  * `owner.webServer`, which the service's fiber does not inject — a third-party
@@ -208,7 +217,12 @@ export function createNotifyRpcHandler(
 
 /** The Connection slice the route fences with; structural, so no host import. */
 interface HostConnectionLike {
-  requestRejection(request: IncomingMessage): 401 | 403 | undefined
+  /**
+   * Removed in DSH 0.3.0. Optional: its absence means "this host admits routes
+   * itself", not "no Web transport" — treating it as required is what kept the
+   * settings page loading forever on 0.3.0.
+   */
+  requestRejection?(request: IncomingMessage): 401 | 403 | undefined
 }
 
 /** The WebServer slice the route registers on; structural. */
@@ -216,7 +230,9 @@ interface HostWebServerLike {
   register(route: {
     kind: 'prefix'
     path: string
-    handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>
+    /** DSH >= 0.3.0 route admission policy; omission means `required`. */
+    auth?: 'anonymous' | 'required' | 'deny'
+    handler: (req: IncomingMessage, res: ServerResponse, peer?: unknown) => void | Promise<void>
   }): () => void
 }
 
@@ -231,8 +247,9 @@ interface InjectContextLike {
  * Mount the `/dsh-notify` channel on the host web server.
  *
  * Soft-injected: a deployment without `connection`/`webServer` (headless) skips
- * the channel and keeps notifying. The route is fenced by the same Host/Origin
- * + browser-auth check Connection applies to its own channels.
+ * the channel and keeps notifying. The route declares `auth: 'required'`, so
+ * DSH applies its own Host/Origin and browser-auth admission before the handler
+ * runs and hands it the admitted Peer.
  *
  * @param ctx - the plugin's host cordis context.
  * @param bridge - service wiring: read the current config and apply a partial write.
@@ -246,7 +263,7 @@ export function installNotifyRpc(
   ctx.inject(['connection', 'webServer'], (rpcCtxUnknown: unknown) => {
     const rpcCtx = rpcCtxUnknown as InjectContextLike
     const { connection, webServer } = rpcCtx
-    if (typeof connection?.requestRejection !== 'function' || typeof webServer?.register !== 'function') {
+    if (typeof webServer?.register !== 'function') {
       log.warn?.('[notify] DSH Connection RPC transport unavailable — settings page disabled | 无 Connection/webServer，设置页不可用')
       return
     }
@@ -255,11 +272,23 @@ export function installNotifyRpc(
       () => webServer.register({
         kind: 'prefix',
         path: NOTIFY_RPC_CHANNEL,
-        handler: async (req, res) => {
-          const rejection = connection.requestRejection(req)
-          if (rejection !== undefined) {
-            res.writeHead(rejection)
-            res.end(rejection === 401 ? 'unauthorized' : 'forbidden')
+        // DSH >= 0.3.0: route admission replaced `connection.requestRejection`.
+        // The host default is already `required`; declaring it documents the
+        // fence and guarantees the handler receives the admitted Peer.
+        auth: 'required',
+        handler: async (req, res, peer) => {
+          if (typeof connection?.requestRejection === 'function') {
+            // DSH < 0.3.0: no route-level admission, so fence the route here.
+            const rejection = connection.requestRejection(req)
+            if (rejection !== undefined) {
+              res.writeHead(rejection)
+              res.end(rejection === 401 ? 'unauthorized' : 'forbidden')
+              return
+            }
+          } else if (peer === undefined) {
+            // A carrier that resolved no Peer must never reach the bridge.
+            res.writeHead(401, { 'Cache-Control': 'no-store' })
+            res.end('unauthorized')
             return
           }
           await serveRpc(req, res, handler)
