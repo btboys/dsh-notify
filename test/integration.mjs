@@ -3,13 +3,12 @@
  * the /dsh-notify RPC channel serves the configuration — the primary surface
  * for the Web "通知" settings page.
  *
- * The channel is a `webServer` prefix route (NOT `connection.rpc.handle()`,
- * which a third-party plugin cannot use: its registry captures the Connection
- * service's own context as owner, and that fiber does not inject `webServer`).
- * This test therefore provides the same two services a live host does —
- * `connection.requestRejection` + `webServer.register` — captures the route,
- * and drives it with a real request/response pair to exercise the whole wire
- * path: path parsing → JSON envelope → endpoint dispatch → response envelope.
+ * The channel is a `webServer` prefix route whose access is governed by the
+ * WebServer route policy (`auth: 'required'`), with a legacy
+ * `connection.requestRejection` fence when an old host provides it. This test
+ * captures the route from `webServer.register` and drives it with a real
+ * request/response pair to exercise the whole wire path: path parsing → JSON
+ * envelope → endpoint dispatch → response envelope.
  */
 
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -95,7 +94,35 @@ async function run() {
     process.exitCode = 1
     return
   }
+  if (route.auth !== 'required') {
+    console.error(`✗ route must require WebServer authentication, got auth=${route.auth}`)
+    process.exitCode = 1
+    return
+  }
   console.log(`✓ route registered: prefix ${route.path}`)
+
+  // Current DSH (>=0.3): Connection no longer exposes requestRejection; the
+  // route must still register and serve, protected by WebServer auth policy.
+  const modernCtx = new Context()
+  let modernRoute = null
+  modernCtx.provide('connection', {})
+  modernCtx.provide('webServer', { register: (registered) => { modernRoute = registered; return () => {} } })
+  await modernCtx.plugin(notifyPlugin, { enabled: true })
+  if (modernRoute === null) {
+    console.error('✗ route not registered on a DSH 0.3+ connection (no requestRejection)')
+    process.exitCode = 1
+    return
+  }
+  const modernRes = await callRoute(modernRoute, NOTIFY_ENDPOINTS.configGet, {
+    type: 'client-request', rpcId: 'rpc-modern', method: NOTIFY_ENDPOINTS.configGet, payload: {},
+  })
+  if (modernRes.statusCode !== 200 || JSON.parse(modernRes.body).result?.ok !== true) {
+    console.error(`✗ configGet failed on modern connection: ${modernRes.statusCode} ${modernRes.body}`)
+    process.exitCode = 1
+    return
+  }
+  console.log('✓ DSH 0.3+ connection (no requestRejection) registers and serves the route')
+  await modernCtx.fiber.dispose()
 
   // An unauthenticated request is fenced before dispatch.
   const fenceCtx = new Context()

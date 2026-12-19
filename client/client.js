@@ -2938,19 +2938,26 @@ window.__ModuleLoader__.load({ id: "dsh-notify-plugin", factory: (require) => {
 				setDraft(merge);
 			};
 			const fetchConfig = async () => {
-				const res = await props.rpcCall(NOTIFY_RPC_CHANNEL, NOTIFY_ENDPOINTS.configGet, {});
-				if (res.ok && res.value && typeof res.value === "object") {
-					setConfig(res.value);
-					setDraft(res.value);
-					setLoad({ status: "ready" });
-				} else if (!res.ok) setLoad({
-					status: "error",
-					message: res.error?.message ?? "failed to load config"
-				});
-				else setLoad({
-					status: "error",
-					message: "config not available"
-				});
+				try {
+					const res = await props.rpcCall(NOTIFY_RPC_CHANNEL, NOTIFY_ENDPOINTS.configGet, {});
+					if (res.ok && res.value && typeof res.value === "object") {
+						setConfig(res.value);
+						setDraft(res.value);
+						setLoad({ status: "ready" });
+					} else if (!res.ok) setLoad({
+						status: "error",
+						message: res.error?.message ?? "failed to load config"
+					});
+					else setLoad({
+						status: "error",
+						message: "config not available"
+					});
+				} catch (error) {
+					setLoad({
+						status: "error",
+						message: error instanceof Error ? error.message : String(error)
+					});
+				}
 			};
 			(0, react.useEffect)(() => {
 				fetchConfig();

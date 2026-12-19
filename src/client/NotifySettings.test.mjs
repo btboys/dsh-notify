@@ -147,3 +147,12 @@ test('association updates credentials without replacing edits made during pollin
   assert.equal(value('wecomAibotChatIds').value, 'saved-chat')
   assert.equal(value('wecomAibotBotId').value, 'new')
 })
+
+test('thrown config transport error leaves loading and shows an alert', async () => {
+  const h = harness()
+  const props = { t: (key) => key, rpcCall: async () => { throw new Error('transport failure: HTTP 405') } }
+  const page = h.mount(h.component, props)
+  page.render(); await flush()
+  const tree = page.render()
+  assert.ok(nodes(tree).some((n) => n.props?.role === 'alert' && String(n.props.children).includes('transport failure: HTTP 405')))
+})

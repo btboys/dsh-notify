@@ -5,16 +5,14 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
  * Notify plugin Web RPC (authenticated channel): the Web settings page ⇄ Host
  * notification-configuration channel.
  *
- * The channel is a plain `webServer` prefix route fenced by Connection's own
- * Host/Origin + browser-auth check (`connection.requestRejection`). It does NOT
- * use `ctx.connection.rpc.handle()`: on current dsh-client-connection that
- * registry captures the Connection service's OWN context as the route owner
- * (`get rpc() { const owner = this.ctx; … }`) and registers through
- * `owner.webServer`, which the service's fiber does not inject — a third-party
- * caller gets `Error: cannot get property "webServer" without inject`, and the
- * throw aborts the calling plugin's activation entirely. Registering the route
- * ourselves is the same transport minus that ownership trap; dsh-advisors
- * (same author, same Web page pattern) does the same.
+ * The channel is a plain `webServer` prefix route. Since DSH 0.3 the WebServer
+ * itself authorizes named routes (`auth: 'required'` by default) through the
+ * `webserver/authorize` event, where Connection applies its Host/Origin +
+ * browser-auth check. Older hosts lack that route policy and expose
+ * `connection.requestRejection` instead, so the handler still consults it when
+ * present. We deliberately do not use `ctx.connection.rpc.handle()`: older
+ * dsh-client-connection versions captured the Connection service's OWN context
+ * as route owner and threw `cannot get property "webServer" without inject`.
  *
  * THE CONSTANTS BELOW ARE DUPLICATED IN `src/client/rpc.ts` — the browser
  * bundle cannot import a Host file. Keep the channel string, endpoint names,
@@ -206,9 +204,9 @@ export function createNotifyRpcHandler(
   }
 }
 
-/** The Connection slice the route fences with; structural, so no host import. */
+/** Legacy Connection rejection fence (removed in DSH 0.3); structural. */
 interface HostConnectionLike {
-  requestRejection(request: IncomingMessage): 401 | 403 | undefined
+  requestRejection?(request: IncomingMessage): 401 | 403 | undefined
 }
 
 /** The WebServer slice the route registers on; structural. */
@@ -216,6 +214,7 @@ interface HostWebServerLike {
   register(route: {
     kind: 'prefix'
     path: string
+    auth?: 'anonymous' | 'required' | 'deny'
     handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>
   }): () => void
 }
@@ -231,8 +230,8 @@ interface InjectContextLike {
  * Mount the `/dsh-notify` channel on the host web server.
  *
  * Soft-injected: a deployment without `connection`/`webServer` (headless) skips
- * the channel and keeps notifying. The route is fenced by the same Host/Origin
- * + browser-auth check Connection applies to its own channels.
+ * the channel and keeps notifying. Named-route authorization is enforced by
+ * WebServer/Connection; legacy hosts are additionally fenced in-handler.
  *
  * @param ctx - the plugin's host cordis context.
  * @param bridge - service wiring: read the current config and apply a partial write.
@@ -246,7 +245,7 @@ export function installNotifyRpc(
   ctx.inject(['connection', 'webServer'], (rpcCtxUnknown: unknown) => {
     const rpcCtx = rpcCtxUnknown as InjectContextLike
     const { connection, webServer } = rpcCtx
-    if (typeof connection?.requestRejection !== 'function' || typeof webServer?.register !== 'function') {
+    if (typeof webServer?.register !== 'function') {
       log.warn?.('[notify] DSH Connection RPC transport unavailable — settings page disabled | 无 Connection/webServer，设置页不可用')
       return
     }
@@ -255,8 +254,11 @@ export function installNotifyRpc(
       () => webServer.register({
         kind: 'prefix',
         path: NOTIFY_RPC_CHANNEL,
+        auth: 'required',
         handler: async (req, res) => {
-          const rejection = connection.requestRejection(req)
+          const rejection = typeof connection?.requestRejection === 'function'
+            ? connection.requestRejection(req)
+            : undefined
           if (rejection !== undefined) {
             res.writeHead(rejection)
             res.end(rejection === 401 ? 'unauthorized' : 'forbidden')

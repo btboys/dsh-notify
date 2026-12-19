@@ -407,15 +407,19 @@ export function NotifySettings(props: NotifySettingsProps): JSX.Element | null {
   }
 
   const fetchConfig = async (): Promise<void> => {
-    const res = await props.rpcCall(NOTIFY_RPC_CHANNEL, NOTIFY_ENDPOINTS.configGet, {})
-    if (res.ok && res.value && typeof res.value === 'object') {
-      setConfig(res.value as NotifyRpcConfig)
-      setDraft(res.value as NotifyRpcConfig)
-      setLoad({ status: 'ready' })
-    } else if (!res.ok) {
-      setLoad({ status: 'error', message: res.error?.message ?? 'failed to load config' })
-    } else {
-      setLoad({ status: 'error', message: 'config not available' })
+    try {
+      const res = await props.rpcCall(NOTIFY_RPC_CHANNEL, NOTIFY_ENDPOINTS.configGet, {})
+      if (res.ok && res.value && typeof res.value === 'object') {
+        setConfig(res.value as NotifyRpcConfig)
+        setDraft(res.value as NotifyRpcConfig)
+        setLoad({ status: 'ready' })
+      } else if (!res.ok) {
+        setLoad({ status: 'error', message: res.error?.message ?? 'failed to load config' })
+      } else {
+        setLoad({ status: 'error', message: 'config not available' })
+      }
+    } catch (error) {
+      setLoad({ status: 'error', message: error instanceof Error ? error.message : String(error) })
     }
   }
 
